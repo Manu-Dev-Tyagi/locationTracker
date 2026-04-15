@@ -1,14 +1,46 @@
+const fs = require("fs");
+const path = require("path");
+
+function loadEnvFile() {
+  const envPath = path.join(__dirname, "..", ".env");
+  if (!fs.existsSync(envPath)) return;
+
+  const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const idx = trimmed.indexOf("=");
+    if (idx === -1) continue;
+
+    const key = trimmed.slice(0, idx).trim();
+    const rawValue = trimmed.slice(idx + 1).trim();
+    const unquoted =
+      (rawValue.startsWith('"') && rawValue.endsWith('"')) ||
+      (rawValue.startsWith("'") && rawValue.endsWith("'"))
+        ? rawValue.slice(1, -1)
+        : rawValue;
+
+    if (!(key in process.env)) {
+      process.env[key] = unquoted;
+    }
+  }
+}
+
+loadEnvFile();
+
 const http = require("http");
 const { randomUUID } = require("crypto");
 const getFromDB = require("./getFromDB");
 const saveToDB = require("./saveToDB");
+const { DB_CLIENT } = require("./db");
 
 const PORT = process.env.PORT || 3000;
 
-const APP_NAME = "manu-geocoder";
-const APP_CONTACT = "manu@gmail.com";
+const APP_NAME = process.env.APP_NAME || "manu-geocoder";
+const APP_CONTACT = process.env.APP_CONTACT || "manu@gmail.com";
 
 console.log("Booting geocoder server...");
+console.log(`DB client: ${DB_CLIENT}`);
 
 // ---- helper ----
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

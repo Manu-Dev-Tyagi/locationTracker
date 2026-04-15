@@ -1,6 +1,11 @@
-const pool = require("./db");
+const { DB_CLIENT, pool, getMongoCollection } = require("./db");
 
 async function getFromDB({ street, city, state, zip, email }) {
+  if (DB_CLIENT === "mongodb") {
+    const collection = await getMongoCollection();
+    return collection.findOne({ email, street, city, state, zip });
+  }
+
   const query = `
     SELECT *
     FROM geocode_requests
