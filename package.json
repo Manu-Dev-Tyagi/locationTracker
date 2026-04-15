@@ -1,0 +1,17 @@
+{
+  "name": "locationtracker",
+  "version": "1.0.0",
+  "description": "Open geocoding endpoint using OpenStreetMap Nominatim",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "express": "^5.2.1",
+    "pg": "^8.20.0"
+  }
+}
