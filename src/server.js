@@ -38,6 +38,14 @@ const PORT = process.env.PORT || 3000;
 
 const APP_NAME = process.env.APP_NAME || "manu-geocoder";
 const APP_CONTACT = process.env.APP_CONTACT || "manu@gmail.com";
+const DEFAULT_BULK_LIMIT = 1;
+const MAX_BULK_LIMIT = 2;
+const DEFAULT_BULK_PAGE = 1;
+const DEFAULT_BULK_PAGE_SIZE = 100;
+const MAX_BULK_PAGE_SIZE = 250;
+const BULK_JOB_RETENTION_MS =
+  Number(process.env.BULK_JOB_RETENTION_MS) || 24 * 60 * 60 * 1000;
+const bulkJobs = new Map();
 
 console.log("Booting geocoder server...");
 console.log(`DB client: ${DB_CLIENT}`);
@@ -48,6 +56,125 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function send(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(data));
+}
+
+function createHttpError(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+function normalizePositiveInteger(value, fallback) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function getBulkPagination(payload, totalItems) {
+  const page = normalizePositiveInteger(payload.page, DEFAULT_BULK_PAGE);
+  const requestedPageSize = normalizePositiveInteger(
+    payload.pageSize,
+    DEFAULT_BULK_PAGE_SIZE
+  );
+  const pageSize = Math.min(requestedPageSize, MAX_BULK_PAGE_SIZE);
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const startIndex = (safePage - 1) * pageSize;
+  const endIndex = Math.min(startIndex + pageSize, totalItems);
+
+  return {
+    page: safePage,
+    pageSize,
+    totalPages,
+    startIndex,
+    endIndex,
+    hasNextPage: safePage < totalPages,
+    hasPrevPage: safePage > 1,
+  };
+}
+
+function getJobStatusSummary(job) {
+  return {
+    jobId: job.jobId,
+    status: job.status,
+    totalRequests: job.totalRequests,
+    processedCount: job.processedCount,
+    successCount: job.successCount,
+    notFoundCount: job.notFoundCount,
+    errorCount: job.errorCount,
+    limit: job.limit,
+    createdAt: job.createdAt,
+    startedAt: job.startedAt,
+    completedAt: job.completedAt,
+  };
+}
+
+function createBulkJob(requests, limit) {
+  const jobId = randomUUID();
+  const now = new Date().toISOString();
+  const job = {
+    jobId,
+    status: "queued",
+    requests,
+    results: new Array(requests.length),
+    totalRequests: requests.length,
+    processedCount: 0,
+    successCount: 0,
+    notFoundCount: 0,
+    errorCount: 0,
+    limit,
+    createdAt: now,
+    startedAt: null,
+    completedAt: null,
+  };
+
+  bulkJobs.set(jobId, job);
+  return job;
+}
+
+function finalizeBulkJob(job, status) {
+  job.status = status;
+  job.completedAt = new Date().toISOString();
+}
+
+function cleanupExpiredJobs() {
+  const now = Date.now();
+  for (const [jobId, job] of bulkJobs.entries()) {
+    const completedAt = job.completedAt ? Date.parse(job.completedAt) : null;
+    if (!completedAt) continue;
+
+    if (now - completedAt > BULK_JOB_RETENTION_MS) {
+      bulkJobs.delete(jobId);
+    }
+  }
+}
+
+const bulkJobCleanupTimer = setInterval(cleanupExpiredJobs, 60 * 60 * 1000);
+bulkJobCleanupTimer.unref();
+
+function getBulkJobResultsPage(job, payload) {
+  const pagination = getBulkPagination(payload, job.results.length);
+  return {
+    ...getJobStatusSummary(job),
+    page: pagination.page,
+    pageSize: pagination.pageSize,
+    totalPages: pagination.totalPages,
+    hasNextPage: pagination.hasNextPage,
+    hasPrevPage: pagination.hasPrevPage,
+    nextPage: pagination.hasNextPage ? pagination.page + 1 : null,
+    prevPage: pagination.hasPrevPage ? pagination.page - 1 : null,
+    results: job.results.slice(pagination.startIndex, pagination.endIndex),
+  };
+}
+
+async function parseJsonBody(req) {
+  let raw = "";
+  for await (const chunk of req) raw += chunk;
+
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    throw createHttpError(400, "Invalid JSON");
+  }
 }
 
 function isValidEmail(email) {
@@ -85,69 +212,51 @@ async function requestNominatim(query) {
   return { ok: res.ok, data };
 }
 
-// ---- HANDLER ----
-async function handleGetCoordinate(req, res) {
-  try {
-    let raw = "";
-    for await (const chunk of req) raw += chunk;
+async function processSingleRequest(body) {
+  const {
+    name,
+    email,
+    street,
+    city,
+    state,
+    zip,
+    postalCode,
+    country,
+  } = body;
 
-    let body = {};
-    try {
-      body = raw ? JSON.parse(raw) : {};
-    } catch {
-      return send(res, 400, { error: "Invalid JSON" });
-    }
+  if (!name || !email) {
+    throw createHttpError(400, "Missing user info (name, email required)");
+  }
 
-    const {
-      name,
-      email,
-      street,
-      city,
-      state,
-      zip,
-      postalCode,
-      country,
-    } = body;
+  if (!isValidEmail(email)) {
+    throw createHttpError(400, "Invalid email format");
+  }
 
-    // ---- VALIDATION ----
-    if (!name || !email) {
-      return send(res, 400, {
-        error: "Missing user info (name, email required)",
-      });
-    }
+  if (!street && !city) {
+    throw createHttpError(400, "Provide at least street or city");
+  }
 
-    if (!isValidEmail(email)) {
-      return send(res, 400, {
-        error: "Invalid email format",
-      });
-    }
+  const requestId = randomUUID();
 
-    if (!street && !city) {
-      return send(res, 400, {
-        error: "Provide at least street or city",
-      });
-    }
+  const normalizedStreet = String(street || "").trim();
+  const normalizedCity = String(city || "").trim();
+  const normalizedState = String(state || "").trim();
+  const normalizedCountry = String(country || "USA").trim();
+  const normalizedZip = String(zip || postalCode || "").trim();
 
-    const requestId = randomUUID();
+  const cached = await getFromDB({
+    email,
+    street: normalizedStreet,
+    city: normalizedCity,
+    state: normalizedState,
+    zip: normalizedZip,
+  });
 
-    const normalizedStreet = String(street || "").trim();
-    const normalizedCity = String(city || "").trim();
-    const normalizedState = String(state || "").trim();
-    const c = String(country || "USA").trim();
-    const z = String(zip || postalCode || "").trim();
-
-    // ---- CACHE CHECK (DB-FIRST) ----
-    const cached = await getFromDB({
-      email,
-      street: normalizedStreet,
-      city: normalizedCity,
-      state: normalizedState,
-      zip: z,
-    });
-
-    if (cached) {
-      console.log(`[${requestId}] CACHE HIT`);
-      return send(res, 200, {
+  if (cached) {
+    console.log(`[${requestId}] CACHE HIT`);
+    return {
+      statusCode: 200,
+      payload: {
         requestId,
         name,
         email,
@@ -159,111 +268,341 @@ async function handleGetCoordinate(req, res) {
         street: normalizedStreet,
         city: normalizedCity,
         state: normalizedState,
-        zip: z,
-        country: cached.country || c,
+        zip: normalizedZip,
+        country: cached.country || normalizedCountry,
         source: "cache",
         queryUsed: cached.query_used,
         timestamp: new Date().toISOString(),
-      });
+      },
+    };
+  }
+
+  const queries = [
+    `${normalizedStreet}, ${normalizedCity}, ${normalizedState} ${normalizedZip}, ${normalizedCountry}`,
+    `${normalizedStreet}, ${normalizedCity}, ${normalizedState}, ${normalizedZip}, ${normalizedCountry}`,
+    `${normalizedStreet}, ${normalizedCity}, ${normalizedState}, ${normalizedCountry}`,
+    `${normalizedCity}, ${normalizedState}, ${normalizedCountry}`,
+  ];
+
+  let top = null;
+  let usedQuery = null;
+  let lastTriedQuery = null;
+
+  for (const q of queries) {
+    console.log(`[${requestId}] Trying:`, q);
+    lastTriedQuery = q;
+
+    await sleep(1100);
+
+    const resData = await requestNominatim(q);
+
+    if (resData.ok && resData.data.length > 0) {
+      top = resData.data[0];
+      usedQuery = q;
+      break;
     }
+  }
 
-    const queries = [
-      `${normalizedStreet}, ${normalizedCity}, ${normalizedState} ${z}, ${c}`,
-      `${normalizedStreet}, ${normalizedCity}, ${normalizedState}, ${z}, ${c}`,
-      `${normalizedStreet}, ${normalizedCity}, ${normalizedState}, ${c}`,
-      `${normalizedCity}, ${normalizedState}, ${c}`,
-    ];
-
-    let top = null;
-    let usedQuery = null;
-    let lastTriedQuery = null;
-
-    for (const q of queries) {
-      console.log(`[${requestId}] Trying:`, q);
-      lastTriedQuery = q;
-
-      await sleep(1100);
-
-      const resData = await requestNominatim(q);
-
-      if (resData.ok && resData.data.length > 0) {
-        top = resData.data[0];
-        usedQuery = q;
-        break;
-      }
-    }
-
-    if (!top) {
-      const notFoundObject = {
-        requestId,
-        name,
-        email,
-        status: "NF",
-        latitude: null,
-        longitude: null,
-        displayName: null,
-        type: null,
-        street: normalizedStreet,
-        city: normalizedCity,
-        state: normalizedState,
-        zip: z,
-        country: c,
-        source: "nominatim",
-        queryUsed: lastTriedQuery,
-        message: "Coordinate not found",
-        timestamp: new Date().toISOString(),
-      };
-
-      await saveToDB(notFoundObject);
-      return send(res, 404, notFoundObject);
-    }
-
-    const responseObject = {
+  if (!top) {
+    const notFoundObject = {
       requestId,
-      status: "Found",
-
-      // user
       name,
       email,
-
-      // coordinates
-      latitude: Number(top.lat),
-      longitude: Number(top.lon),
-      displayName: top.display_name,
-      type: top.type,
-
-      // input
+      status: "NF",
+      latitude: null,
+      longitude: null,
+      displayName: null,
+      type: null,
       street: normalizedStreet,
       city: normalizedCity,
       state: normalizedState,
-      zip: z,
-      country: c,
-
-      // metadata
+      zip: normalizedZip,
+      country: normalizedCountry,
       source: "nominatim",
-      queryUsed: usedQuery,
+      queryUsed: lastTriedQuery,
+      message: "Coordinate not found",
       timestamp: new Date().toISOString(),
     };
 
-    await saveToDB(responseObject);
+    await saveToDB(notFoundObject);
+    return {
+      statusCode: 404,
+      payload: notFoundObject,
+    };
+  }
 
-    return send(res, 200, responseObject);
+  const responseObject = {
+    requestId,
+    status: "Found",
+    name,
+    email,
+    latitude: Number(top.lat),
+    longitude: Number(top.lon),
+    displayName: top.display_name,
+    type: top.type,
+    street: normalizedStreet,
+    city: normalizedCity,
+    state: normalizedState,
+    zip: normalizedZip,
+    country: normalizedCountry,
+    source: "nominatim",
+    queryUsed: usedQuery,
+    timestamp: new Date().toISOString(),
+  };
+
+  await saveToDB(responseObject);
+
+  return {
+    statusCode: 200,
+    payload: responseObject,
+  };
+}
+
+async function processBatch(requests, limit = DEFAULT_BULK_LIMIT) {
+  const results = new Array(requests.length);
+  let index = 0;
+  const workerCount = Math.min(
+    requests.length,
+    Math.max(1, Number.isInteger(limit) ? limit : DEFAULT_BULK_LIMIT)
+  );
+
+  async function worker() {
+    while (index < requests.length) {
+      const currentIndex = index++;
+      const currentRequest = requests[currentIndex];
+
+      try {
+        const result = await processSingleRequest(currentRequest);
+        results[currentIndex] = {
+          statusCode: result.statusCode,
+          ...result.payload,
+        };
+      } catch (err) {
+        results[currentIndex] = {
+          statusCode: err.status || 500,
+          error: err.status ? err.message : "Server error",
+          ...(err.status ? {} : { details: err.message }),
+        };
+      }
+
+      await sleep(1100);
+    }
+  }
+
+  const workers = Array.from({ length: workerCount }, () => worker());
+  await Promise.all(workers);
+
+  return results;
+}
+
+async function runBulkJob(job) {
+  job.status = "processing";
+  job.startedAt = new Date().toISOString();
+
+  let index = 0;
+  const workerCount = Math.min(job.requests.length, Math.max(1, job.limit));
+
+  async function worker() {
+    while (index < job.requests.length) {
+      const currentIndex = index++;
+      const currentRequest = job.requests[currentIndex];
+
+      try {
+        const result = await processSingleRequest(currentRequest);
+        const payload = {
+          statusCode: result.statusCode,
+          ...result.payload,
+        };
+
+        job.results[currentIndex] = payload;
+        if (result.statusCode === 200) {
+          job.successCount += 1;
+        } else if (result.statusCode === 404) {
+          job.notFoundCount += 1;
+        } else {
+          job.errorCount += 1;
+        }
+      } catch (err) {
+        job.results[currentIndex] = {
+          statusCode: err.status || 500,
+          error: err.status ? err.message : "Server error",
+          ...(err.status ? {} : { details: err.message }),
+        };
+        job.errorCount += 1;
+      }
+
+      job.processedCount += 1;
+      await sleep(1100);
+    }
+  }
+
+  try {
+    const workers = Array.from({ length: workerCount }, () => worker());
+    await Promise.all(workers);
+    finalizeBulkJob(job, "completed");
   } catch (err) {
-    return send(res, 500, {
-      error: "Server error",
-      details: err.message,
+    console.error(`[${job.jobId}] Bulk job failed`, err);
+    finalizeBulkJob(job, "failed");
+  }
+}
+
+// ---- HANDLER ----
+async function handleGetCoordinate(req, res) {
+  try {
+    const body = await parseJsonBody(req);
+    const result = await processSingleRequest(body);
+    return send(res, result.statusCode, result.payload);
+  } catch (err) {
+    return send(res, err.status || 500, {
+      error: err.status ? err.message : "Server error",
+      ...(err.status ? {} : { details: err.message }),
     });
   }
 }
 
+async function handleGetCoordinatesBulk(req, res) {
+  try {
+    const body = await parseJsonBody(req);
+
+    if (!Array.isArray(body.requests)) {
+      return send(res, 400, { error: "requests must be array" });
+    }
+
+    if (body.requests.length === 0) {
+      return send(res, 400, { error: "requests must not be empty" });
+    }
+
+    const pagination = getBulkPagination(body, body.requests.length);
+    const pagedRequests = body.requests.slice(
+      pagination.startIndex,
+      pagination.endIndex
+    );
+    const limit = Math.min(
+      normalizePositiveInteger(body.limit, DEFAULT_BULK_LIMIT),
+      MAX_BULK_LIMIT
+    );
+    const results = await processBatch(pagedRequests, limit);
+
+    return send(res, 200, {
+      totalRequests: body.requests.length,
+      processedCount: results.length,
+      page: pagination.page,
+      pageSize: pagination.pageSize,
+      totalPages: pagination.totalPages,
+      hasNextPage: pagination.hasNextPage,
+      hasPrevPage: pagination.hasPrevPage,
+      nextPage: pagination.hasNextPage ? pagination.page + 1 : null,
+      prevPage: pagination.hasPrevPage ? pagination.page - 1 : null,
+      limit,
+      results,
+    });
+  } catch (err) {
+    return send(res, err.status || 500, {
+      error: err.status ? err.message : "Server error",
+      ...(err.status ? {} : { details: err.message }),
+    });
+  }
+}
+
+async function handleCreateBulkJob(req, res) {
+  try {
+    const body = await parseJsonBody(req);
+
+    if (!Array.isArray(body.requests)) {
+      return send(res, 400, { error: "requests must be array" });
+    }
+
+    if (body.requests.length === 0) {
+      return send(res, 400, { error: "requests must not be empty" });
+    }
+
+    const limit = Math.min(
+      normalizePositiveInteger(body.limit, DEFAULT_BULK_LIMIT),
+      MAX_BULK_LIMIT
+    );
+    const job = createBulkJob(body.requests, limit);
+    void runBulkJob(job);
+
+    return send(res, 202, {
+      ...getJobStatusSummary(job),
+      statusUrl: `/api/bulk-jobs/${job.jobId}`,
+      resultsUrl: `/api/bulk-jobs/${job.jobId}/results`,
+    });
+  } catch (err) {
+    return send(res, err.status || 500, {
+      error: err.status ? err.message : "Server error",
+      ...(err.status ? {} : { details: err.message }),
+    });
+  }
+}
+
+function handleGetBulkJobStatus(res, jobId) {
+  const job = bulkJobs.get(jobId);
+  if (!job) {
+    return send(res, 404, { error: "Bulk job not found" });
+  }
+
+  return send(res, 200, {
+    ...getJobStatusSummary(job),
+    statusUrl: `/api/bulk-jobs/${job.jobId}`,
+    resultsUrl: `/api/bulk-jobs/${job.jobId}/results`,
+  });
+}
+
+function handleGetBulkJobResults(res, jobId, searchParams) {
+  const job = bulkJobs.get(jobId);
+  if (!job) {
+    return send(res, 404, { error: "Bulk job not found" });
+  }
+
+  return send(
+    res,
+    200,
+    getBulkJobResultsPage(job, {
+      page: searchParams.get("page"),
+      pageSize: searchParams.get("pageSize"),
+    })
+  );
+}
+
 // ---- SERVER ----
 const server = http.createServer((req, res) => {
-  if (req.method === "GET" && req.url === "/health") {
+  const requestUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+
+  if (req.method === "GET" && requestUrl.pathname === "/health") {
     return send(res, 200, { ok: true });
   }
 
-  if (req.method === "POST" && req.url === "/api/getCoordinate") {
+  if (req.method === "POST" && requestUrl.pathname === "/api/getCoordinate") {
     return handleGetCoordinate(req, res);
+  }
+
+  if (
+    req.method === "POST" &&
+    requestUrl.pathname === "/api/getCoordinatesBulk"
+  ) {
+    return handleGetCoordinatesBulk(req, res);
+  }
+
+  if (
+    req.method === "POST" &&
+    requestUrl.pathname === "/api/getCoordinatesBulkAsync"
+  ) {
+    return handleCreateBulkJob(req, res);
+  }
+
+  if (req.method === "GET" && /^\/api\/bulk-jobs\/[^/]+$/.test(requestUrl.pathname)) {
+    const jobId = requestUrl.pathname.split("/").pop();
+    return handleGetBulkJobStatus(res, jobId);
+  }
+
+  if (
+    req.method === "GET" &&
+    /^\/api\/bulk-jobs\/[^/]+\/results$/.test(requestUrl.pathname)
+  ) {
+    const parts = requestUrl.pathname.split("/");
+    const jobId = parts[3];
+    return handleGetBulkJobResults(res, jobId, requestUrl.searchParams);
   }
 
   return send(res, 404, { error: "Not found" });
