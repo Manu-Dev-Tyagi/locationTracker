@@ -46,6 +46,8 @@ const MAX_BULK_PAGE_SIZE = 250;
 const BULK_JOB_RETENTION_MS =
   Number(process.env.BULK_JOB_RETENTION_MS) || 24 * 60 * 60 * 1000;
 const bulkJobs = new Map();
+const NOMINATIM_TIMEOUT_MS =
+  Number(process.env.NOMINATIM_TIMEOUT_MS) || 15000;
 
 console.log("Booting geocoder server...");
 console.log(`DB client: ${DB_CLIENT}`);
@@ -58,10 +60,34 @@ function send(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function createHttpError(status, message) {
+function createHttpError(status, message, options = {}) {
   const error = new Error(message);
   error.status = status;
+  error.code = options.code;
+  error.details = options.details;
   return error;
+}
+
+function formatErrorResponse(err) {
+  const payload = {
+    error: err.status ? err.message : "Server error",
+  };
+
+  if (err.code) {
+    payload.code = err.code;
+  }
+
+  if (err.details) {
+    payload.details = err.details;
+  } else if (!err.status && err.message) {
+    payload.details = err.message;
+  }
+
+  return payload;
+}
+
+function sendError(res, err) {
+  return send(res, err.status || 500, formatErrorResponse(err));
 }
 
 function normalizePositiveInteger(value, fallback) {
@@ -173,12 +199,43 @@ async function parseJsonBody(req) {
   try {
     return raw ? JSON.parse(raw) : {};
   } catch {
-    throw createHttpError(400, "Invalid JSON");
+    throw createHttpError(400, "Invalid JSON", {
+      code: "INVALID_JSON",
+    });
   }
 }
 
 function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function validateBulkRequests(requests) {
+  if (!Array.isArray(requests)) {
+    throw createHttpError(400, "requests must be array", {
+      code: "INVALID_REQUESTS_ARRAY",
+    });
+  }
+
+  if (requests.length === 0) {
+    throw createHttpError(400, "requests must not be empty", {
+      code: "EMPTY_REQUESTS_ARRAY",
+    });
+  }
+}
+
+function buildItemError(err) {
+  return {
+    statusCode: err.status || 500,
+    error: err.status ? err.message : "Server error",
+    ...(err.code ? { code: err.code } : {}),
+    ...(err.details
+      ? { details: err.details }
+      : err.status
+        ? {}
+        : err.message
+          ? { details: err.message }
+          : {}),
+  };
 }
 
 // ---- NOMINATIM CALL ----
@@ -191,25 +248,71 @@ async function requestNominatim(query) {
   });
 
   const url = `https://nominatim.openstreetmap.org/search?${params.toString()}`;
-
-  const res = await fetch(url, {
-    headers: {
-      "User-Agent": `${APP_NAME}/1.0 (${APP_CONTACT})`,
-      "Accept": "application/json",
-      "Accept-Language": "en",
-    },
-  });
-
-  const text = await res.text();
-  let data = [];
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), NOMINATIM_TIMEOUT_MS);
 
   try {
-    data = JSON.parse(text);
-  } catch {
-    console.log("Parse error:", text);
-  }
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": `${APP_NAME}/1.0 (${APP_CONTACT})`,
+        "Accept": "application/json",
+        "Accept-Language": "en",
+      },
+      signal: controller.signal,
+    });
 
-  return { ok: res.ok, data };
+    const text = await res.text();
+    let data = [];
+
+    try {
+      data = text ? JSON.parse(text) : [];
+    } catch {
+      throw createHttpError(502, "Invalid response received from geocoding provider", {
+        code: "NOMINATIM_INVALID_RESPONSE",
+        details: {
+          upstreamStatus: res.status,
+        },
+      });
+    }
+
+    if (!res.ok) {
+      throw createHttpError(502, "Geocoding provider request failed", {
+        code: "NOMINATIM_UPSTREAM_ERROR",
+        details: {
+          upstreamStatus: res.status,
+          upstreamStatusText: res.statusText,
+        },
+      });
+    }
+
+    if (!Array.isArray(data)) {
+      throw createHttpError(502, "Unexpected response received from geocoding provider", {
+        code: "NOMINATIM_UNEXPECTED_PAYLOAD",
+      });
+    }
+
+    return { ok: true, data };
+  } catch (err) {
+    if (err.name === "AbortError") {
+      throw createHttpError(504, "Geocoding provider timed out", {
+        code: "NOMINATIM_TIMEOUT",
+        details: {
+          timeoutMs: NOMINATIM_TIMEOUT_MS,
+        },
+      });
+    }
+
+    if (err.status) {
+      throw err;
+    }
+
+    throw createHttpError(502, "Unable to reach geocoding provider", {
+      code: "NOMINATIM_NETWORK_ERROR",
+      details: err.message,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function processSingleRequest(body) {
@@ -225,15 +328,21 @@ async function processSingleRequest(body) {
   } = body;
 
   if (!name || !email) {
-    throw createHttpError(400, "Missing user info (name, email required)");
+    throw createHttpError(400, "Missing user info (name, email required)", {
+      code: "MISSING_REQUIRED_FIELDS",
+    });
   }
 
   if (!isValidEmail(email)) {
-    throw createHttpError(400, "Invalid email format");
+    throw createHttpError(400, "Invalid email format", {
+      code: "INVALID_EMAIL",
+    });
   }
 
   if (!street && !city) {
-    throw createHttpError(400, "Provide at least street or city");
+    throw createHttpError(400, "Provide at least street or city", {
+      code: "MISSING_LOCATION_FIELDS",
+    });
   }
 
   const requestId = randomUUID();
@@ -244,13 +353,21 @@ async function processSingleRequest(body) {
   const normalizedCountry = String(country || "USA").trim();
   const normalizedZip = String(zip || postalCode || "").trim();
 
-  const cached = await getFromDB({
-    email,
-    street: normalizedStreet,
-    city: normalizedCity,
-    state: normalizedState,
-    zip: normalizedZip,
-  });
+  let cached = null;
+  try {
+    cached = await getFromDB({
+      email,
+      street: normalizedStreet,
+      city: normalizedCity,
+      state: normalizedState,
+      zip: normalizedZip,
+    });
+  } catch (err) {
+    throw createHttpError(503, "Unable to read from database cache", {
+      code: "DB_READ_FAILED",
+      details: err.message,
+    });
+  }
 
   if (cached) {
     console.log(`[${requestId}] CACHE HIT`);
@@ -324,7 +441,14 @@ async function processSingleRequest(body) {
       timestamp: new Date().toISOString(),
     };
 
-    await saveToDB(notFoundObject);
+    try {
+      await saveToDB(notFoundObject);
+    } catch (err) {
+      throw createHttpError(503, "Coordinates were processed but could not be saved", {
+        code: "DB_WRITE_FAILED",
+        details: err.message,
+      });
+    }
     return {
       statusCode: 404,
       payload: notFoundObject,
@@ -350,7 +474,14 @@ async function processSingleRequest(body) {
     timestamp: new Date().toISOString(),
   };
 
-  await saveToDB(responseObject);
+  try {
+    await saveToDB(responseObject);
+  } catch (err) {
+    throw createHttpError(503, "Coordinates were found but could not be saved", {
+      code: "DB_WRITE_FAILED",
+      details: err.message,
+    });
+  }
 
   return {
     statusCode: 200,
@@ -378,11 +509,7 @@ async function processBatch(requests, limit = DEFAULT_BULK_LIMIT) {
           ...result.payload,
         };
       } catch (err) {
-        results[currentIndex] = {
-          statusCode: err.status || 500,
-          error: err.status ? err.message : "Server error",
-          ...(err.status ? {} : { details: err.message }),
-        };
+        results[currentIndex] = buildItemError(err);
       }
 
       await sleep(1100);
@@ -423,11 +550,7 @@ async function runBulkJob(job) {
           job.errorCount += 1;
         }
       } catch (err) {
-        job.results[currentIndex] = {
-          statusCode: err.status || 500,
-          error: err.status ? err.message : "Server error",
-          ...(err.status ? {} : { details: err.message }),
-        };
+        job.results[currentIndex] = buildItemError(err);
         job.errorCount += 1;
       }
 
@@ -453,24 +576,14 @@ async function handleGetCoordinate(req, res) {
     const result = await processSingleRequest(body);
     return send(res, result.statusCode, result.payload);
   } catch (err) {
-    return send(res, err.status || 500, {
-      error: err.status ? err.message : "Server error",
-      ...(err.status ? {} : { details: err.message }),
-    });
+    return sendError(res, err);
   }
 }
 
 async function handleGetCoordinatesBulk(req, res) {
   try {
     const body = await parseJsonBody(req);
-
-    if (!Array.isArray(body.requests)) {
-      return send(res, 400, { error: "requests must be array" });
-    }
-
-    if (body.requests.length === 0) {
-      return send(res, 400, { error: "requests must not be empty" });
-    }
+    validateBulkRequests(body.requests);
 
     const pagination = getBulkPagination(body, body.requests.length);
     const pagedRequests = body.requests.slice(
@@ -497,24 +610,14 @@ async function handleGetCoordinatesBulk(req, res) {
       results,
     });
   } catch (err) {
-    return send(res, err.status || 500, {
-      error: err.status ? err.message : "Server error",
-      ...(err.status ? {} : { details: err.message }),
-    });
+    return sendError(res, err);
   }
 }
 
 async function handleCreateBulkJob(req, res) {
   try {
     const body = await parseJsonBody(req);
-
-    if (!Array.isArray(body.requests)) {
-      return send(res, 400, { error: "requests must be array" });
-    }
-
-    if (body.requests.length === 0) {
-      return send(res, 400, { error: "requests must not be empty" });
-    }
+    validateBulkRequests(body.requests);
 
     const limit = Math.min(
       normalizePositiveInteger(body.limit, DEFAULT_BULK_LIMIT),
@@ -529,10 +632,7 @@ async function handleCreateBulkJob(req, res) {
       resultsUrl: `/api/bulk-jobs/${job.jobId}/results`,
     });
   } catch (err) {
-    return send(res, err.status || 500, {
-      error: err.status ? err.message : "Server error",
-      ...(err.status ? {} : { details: err.message }),
-    });
+    return sendError(res, err);
   }
 }
 
