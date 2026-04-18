@@ -48,6 +48,9 @@ const BULK_JOB_RETENTION_MS =
 const bulkJobs = new Map();
 const NOMINATIM_TIMEOUT_MS =
   Number(process.env.NOMINATIM_TIMEOUT_MS) || 15000;
+/** Pause after each bulk row so total Nominatim traffic stays under 1 req/s (Nominatim policy). */
+const NOMINATIM_BULK_ITEM_DELAY_MS =
+  Number(process.env.NOMINATIM_BULK_ITEM_DELAY_MS) || 2000;
 
 console.log("Booting geocoder server...");
 console.log(`DB client: ${DB_CLIENT}`);
@@ -489,13 +492,11 @@ async function processSingleRequest(body) {
   };
 }
 
-async function processBatch(requests, limit = DEFAULT_BULK_LIMIT) {
+async function processBatch(requests, _limit = DEFAULT_BULK_LIMIT) {
   const results = new Array(requests.length);
   let index = 0;
-  const workerCount = Math.min(
-    requests.length,
-    Math.max(1, Number.isInteger(limit) ? limit : DEFAULT_BULK_LIMIT)
-  );
+  // Nominatim allows ~1 request/s; never run multiple bulk workers — they share one provider.
+  const workerCount = 1;
 
   async function worker() {
     while (index < requests.length) {
@@ -512,7 +513,7 @@ async function processBatch(requests, limit = DEFAULT_BULK_LIMIT) {
         results[currentIndex] = buildItemError(err);
       }
 
-      await sleep(1100);
+      await sleep(NOMINATIM_BULK_ITEM_DELAY_MS);
     }
   }
 
@@ -527,7 +528,8 @@ async function runBulkJob(job) {
   job.startedAt = new Date().toISOString();
 
   let index = 0;
-  const workerCount = Math.min(job.requests.length, Math.max(1, job.limit));
+  // Same as processBatch: one Nominatim stream for the whole job.
+  const workerCount = 1;
 
   async function worker() {
     while (index < job.requests.length) {
@@ -555,7 +557,7 @@ async function runBulkJob(job) {
       }
 
       job.processedCount += 1;
-      await sleep(1100);
+      await sleep(NOMINATIM_BULK_ITEM_DELAY_MS);
     }
   }
 

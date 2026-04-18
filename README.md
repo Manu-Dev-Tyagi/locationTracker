@@ -15,6 +15,197 @@ Server default:
 http://localhost:3000
 ```
 
+## Database Setup Commands
+
+This section collects all DB-related commands in one place.
+
+### Option A: local MongoDB setup
+
+Start local MongoDB if it is not already running.
+
+If you installed MongoDB with Homebrew:
+
+```bash
+brew services start mongodb-community
+```
+
+Check that MongoDB is running:
+
+```bash
+mongosh
+```
+
+If connected successfully, you should see something like:
+
+```text
+Connecting to: mongodb://127.0.0.1:27017/
+```
+
+Use the project database:
+
+```javascript
+use locationMaster
+```
+
+### Project env for local MongoDB
+
+Create or update `.env` like this:
+
+```env
+PORT=3000
+APP_NAME=manu-geocoder
+APP_CONTACT=manu@gmail.com
+
+DB_CLIENT=mongodb
+MONGO_URI=mongodb://127.0.0.1:27017
+MONGO_DB_NAME=locationMaster
+MONGO_COLLECTION=geocode_requests
+```
+
+### Install project and run server
+
+```bash
+npm install
+npm start
+```
+
+### Verify local MongoDB data
+
+Open Mongo shell:
+
+```bash
+mongosh "mongodb://127.0.0.1:27017/locationMaster"
+```
+
+Run these checks:
+
+```javascript
+db.geocode_requests.countDocuments()
+```
+
+```javascript
+db.geocode_requests.find().limit(5).pretty()
+```
+
+```javascript
+db.geocode_requests.aggregate([
+  { $group: { _id: "$source", count: { $sum: 1 } } }
+])
+```
+
+### Import Excel data into local MongoDB
+
+Install Python dependencies:
+
+```bash
+python3 -m pip install pandas openpyxl pymongo
+```
+
+Run the importer:
+
+```bash
+python3 import_to_mongo.py
+```
+
+If the Excel file is somewhere else:
+
+```bash
+EXCEL_FILE="/full/path/to/customer_contact.xlsx" python3 import_to_mongo.py
+```
+
+### Verify imported Excel rows
+
+```bash
+mongosh "mongodb://127.0.0.1:27017/locationMaster" --eval 'db.geocode_requests.countDocuments({ source: "excel_import" })'
+```
+
+```bash
+mongosh "mongodb://127.0.0.1:27017/locationMaster" --eval 'db.geocode_requests.find({ source: "excel_import" }).limit(5).pretty()'
+```
+
+### Option B: MongoDB Atlas setup later
+
+When moving from local DB to cloud DB:
+
+1. Create an Atlas cluster
+2. Create a database user
+3. Add network access
+4. Copy the connection string
+
+Example `.env` values for Atlas:
+
+```env
+DB_CLIENT=mongodb
+MONGO_URI=mongodb+srv://USERNAME:PASSWORD@cluster0.xxxxx.mongodb.net/locationMaster?retryWrites=true&w=majority
+MONGO_DB_NAME=locationMaster
+MONGO_COLLECTION=geocode_requests
+```
+
+Important:
+
+- encode special characters in password
+- `#` becomes `%23`
+
+Test Atlas connection:
+
+```bash
+mongosh "mongodb+srv://cluster0.xxxxx.mongodb.net/locationMaster" --apiVersion 1 --username USERNAME
+```
+
+Import Excel data into Atlas:
+
+```bash
+MONGO_URI='mongodb+srv://USERNAME:PASSWORD@cluster0.xxxxx.mongodb.net/locationMaster?retryWrites=true&w=majority' \
+MONGO_DB_NAME='locationMaster' \
+MONGO_COLLECTION='geocode_requests' \
+python3 import_to_mongo.py
+```
+
+### Option C: PostgreSQL setup
+
+Create DB and user:
+
+```bash
+psql postgres
+```
+
+Then run:
+
+```sql
+CREATE DATABASE "locationMaster";
+CREATE USER geocoder_user WITH PASSWORD 'manu321';
+GRANT ALL PRIVILEGES ON DATABASE "locationMaster" TO geocoder_user;
+```
+
+Run schema:
+
+```bash
+psql -U geocoder_user -d locationMaster -f sql/setup.sql
+```
+
+Use this `.env` for Postgres:
+
+```env
+DB_CLIENT=postgres
+DB_USER=geocoder_user
+DB_HOST=localhost
+DB_NAME=locationMaster
+DB_PASSWORD=manu321
+DB_PORT=5432
+```
+
+### Quick DB setup summary
+
+For your current local MongoDB flow, the usual command sequence is:
+
+```bash
+brew services start mongodb-community
+python3 -m pip install pandas openpyxl pymongo
+npm install
+python3 import_to_mongo.py
+npm start
+```
+
 ## Current Flow
 
 For every address request, the server does this:
